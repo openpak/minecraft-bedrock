@@ -1,0 +1,24 @@
+[Unit]
+Description=OpenPak Minecraft Bedrock services backend (bedrockd, HTTP/WS 23590, health/erasure 23591)
+After=network-online.target openpak-postgres.service openpak-xbl.service openpak-playfab.service
+
+[Container]
+ContainerName=openpak-minecraft-bedrock
+Image=ghcr.io/openpak/minecraft-bedrock:latest
+Network=openpak.network
+PublishPort=127.0.0.1:23591:23591
+Volume=openpak-minecraft-bedrock:/app/data:Z
+EnvironmentFile=%h/openpak/deploy/.env
+Environment=BEDROCK_ADDR=:23590
+Environment=BEDROCK_HEALTH_ADDR=:23591
+Environment=BEDROCK_STORAGE_DIR=/app/data
+Environment=PLAYFAB_INTERNAL_URL=http://host.containers.internal:22651
+Environment=XBL_INTERNAL_URL=http://openpak-xbl:23513
+Environment=REWARDS_EVENTS_URL=http://openpak-rewards:20180
+Environment=BEDROCK_REWARDS_GAME=minecraft
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,481 @@
+// Package signaling implements Minecraft Bedrock's NetherNet WebRTC Signaling
+// WebSocket (wss://signaling-*.franchise.minecraft-services.net/ws/v1.0/messaging/connect).
+//
+// It delivers coturn TURN REST credentials (TurnConfigResult), relays JSON-RPC
+// 2.0 NetherNetMessage frames between connected peers, and tracks active
+// peer-to-peer world sessions to emit OpenPak Rewards milestones
+// (game_sessions.minecraft, minecraft_worlds_hosted, minecraft_4p_sessions).
+package signaling
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	emit "github.com/openpak/rewards-emit"
+
+	"github.com/openpak/minecraft-bedrock/internal/auth"
+	"github.com/openpak/minecraft-bedrock/internal/ws"
+)
+
+// Relay is the NetherNet WebRTC signaling hub.
+type Relay struct {
+	Auth       *auth.Service
+	Log        *slog.Logger
+	TURNSecret string
+	TURNURLs   []string
+	STUNURLs   []string
+	TURNTTL    time.Duration
+	Rewards    *emit.Client
+	SessionMin time.Duration
+	Now        func() time.Time
+
+	mu       sync.Mutex
+	peers    map[string]*peer // networkId or xuid -> peer
+	sessions map[string]*worldSession
+}
+
+type peer struct {
+	id        string
+	accountID string
+	xuid      string
+	c         *ws.Conn
+	aliases   []string
+}
+
+type worldSession struct {
+	hostAccount string
+	hostPeerID  string
+	startedAt   time.Time
+	members     map[string]time.Time // accountID -> joinedAt
+	emitted     map[string]bool      // metric:accountID -> emitted
+}
+
+func (r *Relay) now() time.Time {
+	if r.Now != nil {
+		return r.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (r *Relay) log() *slog.Logger {
+	if r.Log != nil {
+		return r.Log
+	}
+	return slog.Default()
+}
+
+func (r *Relay) sessionMin() time.Duration {
+	if r.SessionMin > 0 {
+		return r.SessionMin
+	}
+	return emit.SessionMin()
+}
+
+// ServeHTTP upgrades and serves NetherNet WebRTC signaling sockets.
+func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	id, err := r.Auth.Authenticate(req)
+	if err != nil {
+		// Allow networkId-scoped signaling if X-Network-Id is supplied by local test harnesses,
+		// otherwise require a valid MCToken / XBL3.0 / PlayFab EntityToken.
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	netID := extractNetworkID(req, id)
+	protos := []string{}
+	if raw := req.Header.Get("Sec-WebSocket-Protocol"); raw != "" {
+		for _, p := range strings.Split(raw, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				protos = append(protos, p)
+			}
+		}
+	}
+	c, err := ws.Accept(w, req, protos...)
+	if err != nil {
+		r.log().Warn("signaling: upgrade failed", "err", err)
+		return
+	}
+	p := &peer{
+		id:        netID,
+		accountID: id.AccountID,
+		xuid:      id.XUID,
+		c:         c,
+		aliases:   []string{netID},
+	}
+	r.register(p)
+	defer func() {
+		r.unregister(p)
+		_ = c.Close()
+	}()
+
+	// Send initial TURN/STUN credentials push so NetherNet can gather relay candidates immediately.
+	if hello := r.turnConfigPush(netID); hello != nil {
+		_ = c.WriteText(hello)
+	}
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		t := time.NewTicker(25 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				if c.Ping() != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		op, msg, err := c.Read()
+		if err != nil {
+			return
+		}
+		if op == ws.OpText {
+			r.handleFrame(p, msg)
+		}
+	}
+}
+
+func extractNetworkID(req *http.Request, id *auth.Identity) string {
+	parts := strings.Split(strings.Trim(req.URL.Path, "/"), "/")
+	if len(parts) > 0 {
+		last := parts[len(parts)-1]
+		if last != "" && !strings.EqualFold(last, "connect") && !strings.EqualFold(last, "signaling") {
+			return last
+		}
+	}
+	for _, k := range []string{"networkId", "netherNetId", "id"} {
+		if v := strings.TrimSpace(req.URL.Query().Get(k)); v != "" {
+			return v
+		}
+	}
+	if id.XUID != "" {
+		return id.XUID
+	}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return strconv.FormatUint(binary.BigEndian.Uint64(b[:])>>1, 10)
+}
+
+func (r *Relay) register(p *peer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.peers == nil {
+		r.peers = make(map[string]*peer)
+	}
+	r.peers[p.id] = p
+	if p.xuid != "" && p.xuid != p.id {
+		r.peers[p.xuid] = p
+		p.aliases = append(p.aliases, p.xuid)
+	}
+}
+
+func (r *Relay) unregister(p *peer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range p.aliases {
+		if r.peers[a] == p {
+			delete(r.peers, a)
+		}
+	}
+	for sid, sess := range r.sessions {
+		delete(sess.members, p.accountID)
+		if len(sess.members) == 0 || sess.hostPeerID == p.id {
+			delete(r.sessions, sid)
+		}
+	}
+}
+
+func (r *Relay) handleFrame(sender *peer, raw []byte) {
+	var frame map[string]any
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		return
+	}
+	// JSON-RPC 2.0 request/notification (Bedrock v1.21+/v1.26+ SignalingService).
+	if method, _ := frame["method"].(string); method != "" {
+		r.handleJSONRPC(sender, frame, method)
+		return
+	}
+	// Legacy flat NetherNet envelope (Type/From/To/Message).
+	if from := strVal(frame, "From", "from"); from != "" && from != sender.id {
+		r.addAlias(sender, from)
+	}
+	to := strVal(frame, "To", "to")
+	if to != "" {
+		r.forwardLegacy(sender, to, frame)
+	}
+}
+
+func (r *Relay) handleJSONRPC(sender *peer, frame map[string]any, method string) {
+	id := frame["id"]
+	params, _ := frame["params"].(map[string]any)
+	switch strings.ToLower(method) {
+	case "ping", "heartbeat":
+		if id != nil {
+			r.sendJSON(sender, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"ok": true}})
+		}
+	case "turnconfig", "getturnconfig", "turnauth", "requestturncredentials":
+		res := r.buildTurnConfig(sender.id)
+		if id != nil {
+			r.sendJSON(sender, map[string]any{"jsonrpc": "2.0", "id": id, "result": res})
+		}
+	case "nethernetmessage", "signal", "sendmessage", "send":
+		to := strVal(params, "to", "To", "netherNetId", "recipientId")
+		if from := strVal(params, "from", "From", "senderId"); from != "" {
+			r.addAlias(sender, from)
+		}
+		delivered := false
+		if to != "" {
+			if dst := r.lookup(to); dst != nil && dst != sender {
+				outParams := make(map[string]any, len(params)+1)
+				for k, v := range params {
+					outParams[k] = v
+				}
+				outParams["from"] = sender.id
+				outParams["From"] = sender.id
+				r.sendJSON(dst, map[string]any{
+					"jsonrpc": "2.0",
+					"method":  method,
+					"params":  outParams,
+				})
+				delivered = true
+				r.recordPeerLink(dst, sender)
+			}
+		}
+		if id != nil {
+			r.sendJSON(sender, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"delivered": delivered}})
+		}
+	default:
+		if id != nil {
+			r.sendJSON(sender, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+		}
+	}
+}
+
+func (r *Relay) forwardLegacy(sender *peer, to string, frame map[string]any) {
+	dst := r.lookup(to)
+	if dst == nil || dst == sender {
+		return
+	}
+	frame["From"] = sender.id
+	if _, ok := frame["from"]; ok {
+		frame["from"] = sender.id
+	}
+	r.sendJSON(dst, frame)
+	r.recordPeerLink(dst, sender)
+}
+
+func (r *Relay) addAlias(p *peer, alias string) {
+	if len(alias) == 0 || len(alias) > 128 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(p.aliases) >= 6 {
+		return
+	}
+	if _, exists := r.peers[alias]; !exists {
+		r.peers[alias] = p
+		p.aliases = append(p.aliases, alias)
+	}
+}
+
+func (r *Relay) lookup(id string) *peer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.peers[id]
+}
+
+func (r *Relay) sendJSON(p *peer, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	_ = p.c.WriteText(b)
+}
+
+func (r *Relay) recordPeerLink(host, joiner *peer) {
+	if host.accountID == "" || joiner.accountID == "" || host.accountID == joiner.accountID {
+		return
+	}
+	now := r.now()
+	r.mu.Lock()
+	if r.sessions == nil {
+		r.sessions = make(map[string]*worldSession)
+	}
+	sess := r.sessions[host.id]
+	if sess == nil {
+		sess = &worldSession{
+			hostAccount: host.accountID,
+			hostPeerID:  host.id,
+			startedAt:   now,
+			members:     map[string]time.Time{host.accountID: now},
+			emitted:     map[string]bool{},
+		}
+		r.sessions[host.id] = sess
+	}
+	if _, ok := sess.members[joiner.accountID]; !ok {
+		sess.members[joiner.accountID] = now
+	}
+	r.mu.Unlock()
+}
+
+// TickRewards checks active NetherNet world sessions and emits OpenPak Rewards
+// events once >= 2 distinct accounts have been connected for SessionMin.
+func (r *Relay) TickRewards() int {
+	if r.Rewards == nil || !r.Rewards.Enabled() {
+		return 0
+	}
+	now := r.now()
+	minDur := r.sessionMin()
+	var pending []emit.Event
+
+	r.mu.Lock()
+	for sid, sess := range r.sessions {
+		if len(sess.members) < 2 {
+			continue
+		}
+		eligible := make([]string, 0, len(sess.members))
+		for acct, joinedAt := range sess.members {
+			if now.Sub(joinedAt) >= minDur {
+				eligible = append(eligible, acct)
+			}
+		}
+		if len(eligible) < 2 {
+			continue
+		}
+		sort.Strings(eligible)
+		for _, acct := range eligible {
+			k := "game_sessions.minecraft:" + acct
+			if !sess.emitted[k] {
+				sess.emitted[k] = true
+				pending = append(pending, emit.Event{
+					ID:      fmt.Sprintf("game_sessions.minecraft:nethernet:%s:%s", sid, acct),
+					Metric:  "game_sessions.minecraft",
+					Account: acct,
+					Keys:    []string{"nethernet:" + sid},
+					At:      now,
+				})
+			}
+		}
+		// Host milestone.
+		hk := "minecraft_worlds_hosted:" + sess.hostAccount
+		if !sess.emitted[hk] && now.Sub(sess.startedAt) >= minDur {
+			sess.emitted[hk] = true
+			pending = append(pending, emit.Event{
+				ID:      fmt.Sprintf("minecraft_worlds_hosted:nethernet:%s:%s", sid, sess.hostAccount),
+				Metric:  "minecraft_worlds_hosted",
+				Account: sess.hostAccount,
+				Keys:    []string{"host:" + sid},
+				At:      now,
+			})
+		}
+		// 4-player world session milestone.
+		if len(eligible) >= 4 {
+			for _, acct := range eligible {
+				fk := "minecraft_4p_sessions:" + acct
+				if !sess.emitted[fk] {
+					sess.emitted[fk] = true
+					pending = append(pending, emit.Event{
+						ID:      fmt.Sprintf("minecraft_4p_sessions:nethernet:%s:%s", sid, acct),
+						Metric:  "minecraft_4p_sessions",
+						Account: acct,
+						Keys:    []string{"4p:" + sid},
+						At:      now,
+					})
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	for _, ev := range pending {
+		r.Rewards.Event(ev)
+	}
+	return len(pending)
+}
+
+// LivePeers returns the count of active unique WebSocket connections.
+func (r *Relay) LivePeers() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seen := map[*peer]bool{}
+	for _, p := range r.peers {
+		seen[p] = true
+	}
+	return len(seen)
+}
+
+func (r *Relay) buildTurnConfig(netID string) map[string]any {
+	ttl := r.TURNTTL
+	if ttl <= 0 {
+		ttl = 12 * time.Hour
+	}
+	expires := r.now().Add(ttl).Unix()
+	username := fmt.Sprintf("%d:bedrock-%s", expires, netID)
+	password := ""
+	if r.TURNSecret != "" {
+		mac := hmac.New(sha1.New, []byte(r.TURNSecret))
+		mac.Write([]byte(username))
+		password = base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	}
+	servers := make([]map[string]any, 0, len(r.TURNURLs)+len(r.STUNURLs))
+	for _, u := range r.STUNURLs {
+		if u = strings.TrimSpace(u); u != "" {
+			servers = append(servers, map[string]any{"Urls": []string{u}})
+		}
+	}
+	for _, u := range r.TURNURLs {
+		if u = strings.TrimSpace(u); u != "" {
+			servers = append(servers, map[string]any{
+				"Urls":       []string{u},
+				"Username":   username,
+				"Credential": password,
+			})
+		}
+	}
+	return map[string]any{
+		"ExpirationInSeconds": int(ttl.Seconds()),
+		"TurnAuthServers":     servers,
+	}
+}
+
+func (r *Relay) turnConfigPush(netID string) []byte {
+	cfg := r.buildTurnConfig(netID)
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "TurnConfig",
+		"params":  cfg,
+	})
+	return b
+}
+
+func strVal(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case string:
+			if v != "" {
+				return v
+			}
+		case float64:
+			return strconv.FormatFloat(v, 'f', -1, 64)
+		}
+	}
+	return ""
+}

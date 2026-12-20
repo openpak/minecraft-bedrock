@@ -41,13 +41,15 @@
   - `minecraft_4p_sessions` (NetherNet Signaling)
   - `minecraft_gallery_uploads` (Screenshot Gallery)
   - `minecraft_featured_server_joins` (Gatherings / Realms join)
-- **Original OpenPak Cosmetics (`game_id="minecraft"`):**
-  - `openpak-cape-founder` (`persona_capes`, 50 pts)
-  - `openpak-cape-aurora` (`persona_capes`, 75 pts)
-  - `openpak-cape-obsidian` (`persona_capes`, 100 pts)
-  - `openpak-cape-emerald` (`persona_capes`, 100 pts)
-  - `openpak-cape-champion` (`persona_capes`, 200 pts)
-  - `openpak-skinpack-explorers` (`skin_pack`, 150 pts — 4 original 64x64 Explorer skins bundled as a Bedrock skin pack ZIP)
+- **Original OpenPak Cosmetics & Packs (`game_id="minecraft"`, 47 total in-game items):**
+  - **12 Capes (`persona_capes`, 64×32 PNG):** Founder, Aurora, Obsidian, Emerald, Champion, Deep Dark, Netherite, End Starlight, plus seasonal Winter Frost (`12-01`..`02-28`), Cherry Blossom (`03-01`..`05-31`), Summer Solstice (`06-01`..`08-31`), and Harvest Maple (`09-01`..`11-30`).
+  - **6 Skin Packs (`skin_pack`, `.zip`, 24 original 64×64 skins):** Explorers, Master Builders, Nether Raiders, Deep Dark Divers, Cozy Crafters, and Retro Pixel Heroes.
+  - **12 Character Creator Pieces (`persona_head`, `persona_hood`, `persona_face_accessory`, `persona_back`, `persona_top`, `persona_outerwear`, `persona_bottom`, `persona_feet`, `persona_hand`, `.zip`):** Crown, Explorer's Sun Hat (Summer), Aurora Hood, Redstone Goggles, Cyan Visor, Expedition Backpack, Amethyst Crystal Wings, Harbor Jacket, Ember Forge Coat, Crafter Cargo, Glacier Strider Boots (Winter), and Builder Gauntlets.
+  - **5 Custom Emotes (`persona_emote`, `.zip`):** Victory Jump, Pickaxe Salute, Campfire Rest, Star Spin, and Standing Ovation.
+  - **5 Resource Packs (`resource_pack`, `.mcpack`):** Clean Dark UI, Low-Fire Arena, plus seasonal Winter Frost (`12-01`..`02-28`), Spring Blossom (`03-01`..`05-31`), and Cozy Autumn (`09-01`..`11-30`).
+  - **4 Playable World Templates (`world_template`, `.mctemplate` with valid Bedrock NBT `level.dat`):** OpenPak Skyblock Island, Skyline Parkour Gauntlet, Redstone Engineer's Lab, and OpenPak Harbor Village.
+  - **3 Behavior Add-Ons (`addon`, `.mcaddon`):** Builder's QoL Recipes, Cozy Campfire Rest, and seasonal Festival Fireworks Kit (`06-01`..`08-31`).
+  - Out-of-season unowned items are hidden from `/api/persona/items`, `/api/v1.0/layout/*`, and rejected with `409 out_of_season` on `/api/v1.0/transaction/virtual`, while already-owned seasonal items remain in `/api/v1.0/player/inventory` year-round.
 
 ## Storage & Privacy
 

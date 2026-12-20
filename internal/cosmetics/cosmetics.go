@@ -38,7 +38,22 @@ type Item struct {
 	Primary     color.RGBA
 	Accent      color.RGBA
 	Trim        color.RGBA
-	AssetExt    string // png | zip
+	AssetExt    string // png | zip | mcpack | mctemplate | mcaddon
+	SeasonStart string // optional recurring MM-DD UTC window start (e.g. "12-01")
+	SeasonEnd   string // optional recurring MM-DD UTC window end   (e.g. "02-28")
+}
+
+// InSeason reports whether t (UTC) falls inside the item's recurring seasonal window.
+// Year-round items (empty SeasonStart/SeasonEnd) are always in season.
+func (it Item) InSeason(t time.Time) bool {
+	if it.SeasonStart == "" || it.SeasonEnd == "" {
+		return true
+	}
+	md := t.UTC().Format("01-02")
+	if it.SeasonStart <= it.SeasonEnd {
+		return md >= it.SeasonStart && md <= it.SeasonEnd
+	}
+	return md >= it.SeasonStart || md <= it.SeasonEnd
 }
 
 // Catalog is the canonical set of original OpenPak Minecraft Bedrock cosmetics.
@@ -128,10 +143,18 @@ type Handler struct {
 	Auth       *auth.Service
 	Wallet     *emit.Wallet // nil when Rewards wallet is disabled
 	CDNBaseURL string       // e.g. https://cdn.gatherings.franchise.minecraft-services.net/public/openpak
+	Now        func() time.Time
 
-	once   sync.Once
-	assets map[string][]byte
+	once     sync.Once
+	assets   map[string][]byte
 	previews map[string][]byte
+}
+
+func (h *Handler) now() time.Time {
+	if h.Now != nil {
+		return h.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (h *Handler) cdnBase() string {
@@ -146,24 +169,20 @@ func (h *Handler) ensureAssets() {
 		h.assets = make(map[string][]byte, len(Catalog))
 		h.previews = make(map[string][]byte, len(Catalog))
 		for _, it := range Catalog {
-			if it.AssetExt == "png" {
-				h.assets[it.GameRef+".png"] = RenderCapePNG(it.Primary, it.Accent, it.Trim)
-			} else {
-				h.assets[it.GameRef+".zip"] = BuildExplorersSkinPackZip(it)
-			}
-			h.previews[it.GameRef+"-preview.png"] = RenderPreviewPNG(it.Primary, it.Accent, it.Trim)
+			h.assets[it.GameRef+"."+it.AssetExt] = BuildAsset(it)
+			h.previews[it.GameRef+"-preview.png"] = RenderItemPreviewPNG(it)
 		}
 	})
 }
 
-// ServeCDN serves /public/openpak/{file} (cape PNGs, previews, skin pack ZIPs).
+// ServeCDN serves /public/openpak/{file} (cape PNGs, previews, skin packs, persona bundles, mcpack/mctemplate/mcaddon).
 func (h *Handler) ServeCDN(w http.ResponseWriter, r *http.Request) {
 	h.ensureAssets()
 	name := strings.TrimPrefix(r.URL.Path, "/public/openpak/")
 	if b, ok := h.assets[name]; ok {
-		ct := "image/png"
-		if strings.HasSuffix(name, ".zip") {
-			ct = "application/zip"
+		ct := "application/zip"
+		if strings.HasSuffix(name, ".png") {
+			ct = "image/png"
 		}
 		w.Header().Set("Content-Type", ct)
 		w.Header().Set("Cache-Control", "public, max-age=86400")
@@ -293,8 +312,12 @@ func (h *Handler) inventory(w http.ResponseWriter, r *http.Request, id *auth.Ide
 func (h *Handler) personaItems(w http.ResponseWriter, r *http.Request, id *auth.Identity) {
 	owned, _ := h.ownedSet(r.Context(), id)
 	base := h.cdnBase()
+	now := h.now()
 	items := make([]map[string]any, 0, len(Catalog))
 	for _, it := range Catalog {
+		if !owned[it.GameRef] && !it.InSeason(now) {
+			continue
+		}
 		items = append(items, map[string]any{
 			"id":           it.ID,
 			"pieceId":      it.ID,
@@ -316,8 +339,12 @@ func (h *Handler) personaItems(w http.ResponseWriter, r *http.Request, id *auth.
 func (h *Handler) layout(w http.ResponseWriter, r *http.Request, id *auth.Identity) {
 	owned, bal := h.ownedSet(r.Context(), id)
 	base := h.cdnBase()
+	now := h.now()
 	offers := make([]map[string]any, 0, len(Catalog))
 	for _, it := range Catalog {
+		if !owned[it.GameRef] && !it.InSeason(now) {
+			continue
+		}
 		offers = append(offers, map[string]any{
 			"id":           it.ID,
 			"productId":    it.GameRef,
@@ -367,6 +394,10 @@ func (h *Handler) purchase(w http.ResponseWriter, r *http.Request, id *auth.Iden
 	}
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "item_not_found"})
+		return
+	}
+	if !target.InSeason(h.now()) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "out_of_season"})
 		return
 	}
 	price := target.Price

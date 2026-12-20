@@ -8,6 +8,7 @@
 package signaling
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -160,6 +161,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		if op == ws.OpText {
 			r.handleFrame(p, msg)
+		} else if op == ws.OpBinary {
+			r.log().Info("signaling: binary frame", "peer", p.id, "bytes", len(msg), "legacy", p.legacy)
 		}
 	}
 }
@@ -216,7 +219,10 @@ func (r *Relay) unregister(p *peer) {
 
 func (r *Relay) handleFrame(sender *peer, raw []byte) {
 	var frame map[string]any
-	if err := json.Unmarshal(raw, &frame); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&frame); err != nil {
+		r.log().Info("signaling: non-json frame", "peer", sender.id, "bytes", len(raw), "legacy", sender.legacy)
 		return
 	}
 	// JSON-RPC 2.0 request/notification (Bedrock v1.21+/v1.26+ SignalingService).
@@ -234,9 +240,16 @@ func (r *Relay) handleFrame(sender *peer, raw []byte) {
 		return
 	}
 	// Type 0 ping in NetherNet v1.
-	if t, ok := frame["Type"].(float64); ok && t == 0 {
+	if typeInt(frame["Type"]) == 0 && frame["Type"] != nil {
 		r.sendJSON(sender, map[string]any{"Type": 0})
+		return
 	}
+	keys := make([]string, 0, len(frame))
+	for k := range frame {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	r.log().Info("signaling: unhandled frame", "peer", sender.id, "legacy", sender.legacy, "type", frame["Type"], "keys", strings.Join(keys, ","))
 }
 
 func (r *Relay) handleJSONRPC(sender *peer, frame map[string]any, method string) {
@@ -514,12 +527,30 @@ func (r *Relay) turnConfigPush(netID string) []byte {
 	return b
 }
 
+func typeInt(v any) int {
+	switch n := v.(type) {
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i)
+		}
+	case float64:
+		return int(n)
+	case int:
+		return n
+	}
+	return -1
+}
+
 func strVal(m map[string]any, keys ...string) string {
 	for _, k := range keys {
 		switch v := m[k].(type) {
 		case string:
 			if v != "" {
 				return v
+			}
+		case json.Number:
+			if s := v.String(); s != "" {
+				return s
 			}
 		case float64:
 			return strconv.FormatFloat(v, 'f', -1, 64)

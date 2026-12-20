@@ -50,6 +50,7 @@ type peer struct {
 	id        string
 	accountID string
 	xuid      string
+	legacy    bool
 	c         *ws.Conn
 	aliases   []string
 }
@@ -57,6 +58,7 @@ type peer struct {
 type worldSession struct {
 	hostAccount string
 	hostPeerID  string
+	legacy      bool
 	startedAt   time.Time
 	members     map[string]time.Time // accountID -> joinedAt
 	emitted     map[string]bool      // metric:accountID -> emitted
@@ -93,6 +95,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	netID := extractNetworkID(req, id)
+	legacy := strings.Contains(strings.ToLower(req.URL.Path), "/signaling/")
 	protos := []string{}
 	if raw := req.Header.Get("Sec-WebSocket-Protocol"); raw != "" {
 		for _, p := range strings.Split(raw, ",") {
@@ -110,18 +113,27 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		id:        netID,
 		accountID: id.AccountID,
 		xuid:      id.XUID,
+		legacy:    legacy,
 		c:         c,
 		aliases:   []string{netID},
 	}
 	r.register(p)
+	r.log().Info("signaling: peer connected", "peer", netID, "legacy", legacy)
 	defer func() {
 		r.unregister(p)
+		r.log().Info("signaling: peer disconnected", "peer", netID, "legacy", legacy)
 		_ = c.Close()
 	}()
 
 	// Send initial TURN/STUN credentials push so NetherNet can gather relay candidates immediately.
-	if hello := r.turnConfigPush(netID); hello != nil {
-		_ = c.WriteText(hello)
+	if legacy {
+		if hello := r.legacyTurnConfigPush(netID); hello != nil {
+			_ = c.WriteText(hello)
+		}
+	} else {
+		if hello := r.turnConfigPush(netID); hello != nil {
+			_ = c.WriteText(hello)
+		}
 	}
 
 	stop := make(chan struct{})
@@ -212,13 +224,18 @@ func (r *Relay) handleFrame(sender *peer, raw []byte) {
 		r.handleJSONRPC(sender, frame, method)
 		return
 	}
-	// Legacy flat NetherNet envelope (Type/From/To/Message).
+	// Legacy flat NetherNet v1 envelope (Type/From/To/Message).
 	if from := strVal(frame, "From", "from"); from != "" && from != sender.id {
 		r.addAlias(sender, from)
 	}
 	to := strVal(frame, "To", "to")
 	if to != "" {
 		r.forwardLegacy(sender, to, frame)
+		return
+	}
+	// Type 0 ping in NetherNet v1.
+	if t, ok := frame["Type"].(float64); ok && t == 0 {
+		r.sendJSON(sender, map[string]any{"Type": 0})
 	}
 }
 
@@ -271,14 +288,23 @@ func (r *Relay) handleJSONRPC(sender *peer, frame map[string]any, method string)
 func (r *Relay) forwardLegacy(sender *peer, to string, frame map[string]any) {
 	dst := r.lookup(to)
 	if dst == nil || dst == sender {
+		r.log().Info("signaling: legacy target missing", "from", sender.id, "to", to)
 		return
 	}
-	frame["From"] = sender.id
-	if _, ok := frame["from"]; ok {
-		frame["from"] = sender.id
+	out := map[string]any{
+		"Type":    1,
+		"From":    sender.id,
+		"Message": frame["Message"],
 	}
-	r.sendJSON(dst, frame)
+	if v, ok := frame["Type"]; ok {
+		out["Type"] = v
+	}
+	if _, ok := frame["message"]; ok && out["Message"] == nil {
+		out["Message"] = frame["message"]
+	}
+	r.log().Info("signaling: legacy relay", "from", sender.id, "to", dst.id)
 	r.recordPeerLink(dst, sender)
+	r.sendJSON(dst, out)
 }
 
 func (r *Relay) addAlias(p *peer, alias string) {
@@ -324,6 +350,7 @@ func (r *Relay) recordPeerLink(host, joiner *peer) {
 		sess = &worldSession{
 			hostAccount: host.accountID,
 			hostPeerID:  host.id,
+			legacy:      host.legacy || joiner.legacy,
 			startedAt:   now,
 			members:     map[string]time.Time{host.accountID: now},
 			emitted:     map[string]bool{},
@@ -361,20 +388,27 @@ func (r *Relay) TickRewards() int {
 			continue
 		}
 		sort.Strings(eligible)
+		sessionMetric := "game_sessions.minecraft"
+		if sess.legacy {
+			sessionMetric = "game_sessions.minecraft-legends"
+		}
 		for _, acct := range eligible {
-			k := "game_sessions.minecraft:" + acct
+			k := sessionMetric + ":" + acct
 			if !sess.emitted[k] {
 				sess.emitted[k] = true
 				pending = append(pending, emit.Event{
-					ID:      fmt.Sprintf("game_sessions.minecraft:nethernet:%s:%s", sid, acct),
-					Metric:  "game_sessions.minecraft",
+					ID:      fmt.Sprintf("%s:nethernet:%s:%s", sessionMetric, sid, acct),
+					Metric:  sessionMetric,
 					Account: acct,
 					Keys:    []string{"nethernet:" + sid},
 					At:      now,
 				})
 			}
 		}
-		// Host milestone.
+		if sess.legacy {
+			continue
+		}
+		// Host milestone (Minecraft Bedrock).
 		hk := "minecraft_worlds_hosted:" + sess.hostAccount
 		if !sess.emitted[hk] && now.Sub(sess.startedAt) >= minDur {
 			sess.emitted[hk] = true
@@ -446,6 +480,7 @@ func (r *Relay) buildTurnConfig(netID string) map[string]any {
 			servers = append(servers, map[string]any{
 				"Urls":       []string{u},
 				"Username":   username,
+				"Password":   password,
 				"Credential": password,
 			})
 		}
@@ -454,6 +489,19 @@ func (r *Relay) buildTurnConfig(netID string) map[string]any {
 		"ExpirationInSeconds": int(ttl.Seconds()),
 		"TurnAuthServers":     servers,
 	}
+}
+
+func (r *Relay) legacyTurnConfigPush(netID string) []byte {
+	cfgBytes, err := json.Marshal(r.buildTurnConfig(netID))
+	if err != nil {
+		return nil
+	}
+	b, _ := json.Marshal(map[string]any{
+		"Type":    2,
+		"From":    "Server",
+		"Message": string(cfgBytes),
+	})
+	return b
 }
 
 func (r *Relay) turnConfigPush(netID string) []byte {

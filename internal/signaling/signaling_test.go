@@ -282,3 +282,118 @@ func TestSignalingRelayAndRewards(t *testing.T) {
 		t.Fatalf("unexpected metric breakdown: %+v", metrics)
 	}
 }
+
+func TestSignalingLegacyNetherNetV1(t *testing.T) {
+	verifier := &stubVerifier{users: map[string]*auth.Identity{
+		"pf-host": {AccountID: "acct-host", PlayFabID: "PFH", XUID: "253500010", DisplayName: "Host"},
+		"pf-join": {AccountID: "acct-join", PlayFabID: "PFJ", XUID: "253500011", DisplayName: "Join"},
+	}}
+	authSvc, err := auth.Open("", verifier)
+	if err != nil {
+		t.Fatalf("auth.Open: %v", err)
+	}
+	now := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+
+	var (
+		mu        sync.Mutex
+		gotEvents []map[string]any
+	)
+	rwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Events []map[string]any `json:"events"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		gotEvents = append(gotEvents, body.Events...)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer rwSrv.Close()
+	rw := emit.New(emit.Config{
+		URL:    rwSrv.URL,
+		Key:    "k",
+		Source: "minecraft-bedrock",
+		Flush:  50 * time.Millisecond,
+	})
+	defer rw.Close(context.Background())
+
+	relay := &Relay{
+		Auth:       authSvc,
+		TURNSecret: "turn-secret",
+		TURNURLs:   []string{"turn:openpak.org:3478"},
+		STUNURLs:   []string{"stun:openpak.org:3478"},
+		Rewards:    rw,
+		SessionMin: 5 * time.Minute,
+		Now: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		},
+	}
+	srv := httptest.NewServer(relay)
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+
+	tokHost, _, _ := authSvc.IssueMCToken(verifier.users["pf-host"])
+	tokJoin, _, _ := authSvc.IssueMCToken(verifier.users["pf-join"])
+
+	cHost := dialWS(t, addr, "/ws/v1.0/signaling/6021874273537191924", "MCToken "+tokHost)
+	defer cHost.conn.Close()
+	cJoin := dialWS(t, addr, "/ws/v1.0/signaling/14425784168317347639", "MCToken "+tokJoin)
+	defer cJoin.conn.Close()
+
+	// Both peers must receive flat NetherNet v1 Type=2 Server Credentials containing Password.
+	for _, c := range []*wsClient{cHost, cJoin} {
+		raw := c.readText(t)
+		var env struct {
+			Type    int    `json:"Type"`
+			From    string `json:"From"`
+			Message string `json:"Message"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal legacy creds: %v (%s)", err, string(raw))
+		}
+		if env.Type != 2 || env.From != "Server" || !strings.Contains(env.Message, `"TurnAuthServers"`) || !strings.Contains(env.Message, `"Password"`) {
+			t.Fatalf("unexpected legacy creds envelope: %+v", env)
+		}
+	}
+
+	// Joiner sends Type=1 CONNECTREQUEST to Host -> Host receives it with From=joiner.
+	sig, _ := json.Marshal(map[string]any{
+		"Type":    1,
+		"To":      "6021874273537191924",
+		"Message": "CONNECTREQUEST 99999 v=0",
+	})
+	cJoin.writeText(t, sig)
+	fwd := cHost.readText(t)
+	if !strings.Contains(string(fwd), `"Type":1`) || !strings.Contains(string(fwd), `"From":"14425784168317347639"`) || !strings.Contains(string(fwd), "CONNECTREQUEST 99999") {
+		t.Fatalf("unexpected forwarded legacy signal: %s", string(fwd))
+	}
+
+	// Advance clock -> TickRewards emits game_sessions.minecraft-legends for both players.
+	nowMu.Lock()
+	now = now.Add(6 * time.Minute)
+	nowMu.Unlock()
+	if n := relay.TickRewards(); n != 2 {
+		t.Fatalf("expected 2 legends rewards events, got %d", n)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		cnt := len(gotEvents)
+		mu.Unlock()
+		if cnt >= 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, ev := range gotEvents {
+		if ev["metric"] != "game_sessions.minecraft-legends" {
+			t.Fatalf("unexpected metric %v, want game_sessions.minecraft-legends", ev["metric"])
+		}
+	}
+}

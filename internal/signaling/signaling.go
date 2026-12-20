@@ -482,20 +482,43 @@ func (r *Relay) buildTurnConfig(netID string) map[string]any {
 		mac.Write([]byte(username))
 		password = base64.StdEncoding.EncodeToString(mac.Sum(nil))
 	}
-	servers := make([]map[string]any, 0, len(r.TURNURLs)+len(r.STUNURLs))
+	var stuns, turns []string
 	for _, u := range r.STUNURLs {
 		if u = strings.TrimSpace(u); u != "" {
-			servers = append(servers, map[string]any{"Urls": []string{u}})
+			stuns = append(stuns, u)
 		}
 	}
 	for _, u := range r.TURNURLs {
 		if u = strings.TrimSpace(u); u != "" {
+			turns = append(turns, u)
+		}
+	}
+	servers := make([]map[string]any, 0, max(len(turns), len(stuns)))
+	switch {
+	case len(turns) > 0:
+		// Pair STUN and TURN URLs in the same TurnAuthServers entry matching
+		// Microsoft's NetherNet contract. NetherNet v1 clients (e.g. Minecraft
+		// Legends) unconditionally append an IceServer per TurnAuthServers entry
+		// for its "stun" URL before appending another for "turn"; a TURN-only
+		// entry leaves an empty IceServer URI that fails CreatePeerConnection.
+		for i, tu := range turns {
+			urls := make([]string, 0, 1+len(stuns))
+			if i == 0 {
+				urls = append(urls, stuns...)
+			} else if len(stuns) > 0 {
+				urls = append(urls, stuns[0])
+			}
+			urls = append(urls, tu)
 			servers = append(servers, map[string]any{
-				"Urls":       []string{u},
+				"Urls":       urls,
 				"Username":   username,
 				"Password":   password,
 				"Credential": password,
 			})
+		}
+	case len(stuns) > 0:
+		for _, su := range stuns {
+			servers = append(servers, map[string]any{"Urls": []string{su}})
 		}
 	}
 	return map[string]any{

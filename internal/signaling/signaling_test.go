@@ -358,6 +358,23 @@ func TestSignalingLegacyNetherNetV1(t *testing.T) {
 		if env.Type != 2 || env.From != "Server" || !strings.Contains(env.Message, `"TurnAuthServers"`) || !strings.Contains(env.Message, `"Password"`) {
 			t.Fatalf("unexpected legacy creds envelope: %+v", env)
 		}
+		var turnCfg struct {
+			TurnAuthServers []struct {
+				Username string   `json:"Username"`
+				Password string   `json:"Password"`
+				Urls     []string `json:"Urls"`
+			} `json:"TurnAuthServers"`
+		}
+		if err := json.Unmarshal([]byte(env.Message), &turnCfg); err != nil {
+			t.Fatalf("unmarshal TurnConfig message: %v", err)
+		}
+		if len(turnCfg.TurnAuthServers) != 1 {
+			t.Fatalf("expected 1 combined TurnAuthServers entry, got %d: %+v", len(turnCfg.TurnAuthServers), turnCfg.TurnAuthServers)
+		}
+		got := turnCfg.TurnAuthServers[0]
+		if got.Username == "" || got.Password == "" || len(got.Urls) != 2 || !strings.HasPrefix(got.Urls[0], "stun:") || !strings.HasPrefix(got.Urls[1], "turn:") {
+			t.Fatalf("expected paired stun+turn URLs with credentials in single entry, got %+v", got)
+		}
 	}
 
 	// Joiner sends Type=1 CONNECTREQUEST to Host -> Host receives it with From=joiner.

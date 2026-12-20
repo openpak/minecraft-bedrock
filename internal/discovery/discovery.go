@@ -51,8 +51,16 @@ func (h *Handler) turnURI() string {
 
 // Environments returns the Bedrock serviceEnvironments map matching v1.26.71.
 func (h *Handler) Environments() map[string]any {
+	return h.EnvironmentsForTitle(h.titleID())
+}
+
+// EnvironmentsForTitle returns the serviceEnvironments map for a specific PlayFab TitleID
+// (e.g., "20CA2" for Minecraft Bedrock, "1401D" for Minecraft Legends).
+func (h *Handler) EnvironmentsForTitle(tid string) map[string]any {
 	d := h.domain()
-	tid := h.titleID()
+	if strings.TrimSpace(tid) == "" {
+		tid = h.titleID()
+	}
 	return map[string]any{
 		"persona": map[string]any{
 			"prod": map[string]any{
@@ -187,7 +195,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if b := strings.TrimSpace(r.URL.Query().Get("buildNumber")); b != "" {
 		build = b
 	}
-	envs := h.Environments()
+	tid := h.titleID()
+	if strings.HasPrefix(build, "1.18.") {
+		// Minecraft Legends (Switch v1.18.19068.0) queries MinecraftPE/builds/1.18.19068
+		// and authenticates against PlayFab title 1401D.
+		tid = "1401D"
+	}
+	envs := h.EnvironmentsForTitle(tid)
 	// Single-service lookup: /api/v1.0/discovery/{serviceName}
 	if len(parts) == 4 && strings.EqualFold(parts[2], "discovery") {
 		if svc, ok := envs[strings.ToLower(parts[3])]; ok {

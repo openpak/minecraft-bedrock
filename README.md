@@ -1,6 +1,6 @@
 # Minecraft Bedrock Services (`openpak/minecraft-bedrock`)
 
-OpenPak's Minecraft Bedrock backend (`bedrockd`), serving Switch (`0100D71004694000`, verified on `v1.26.71` / `v10878976`) and cross-platform Bedrock clients across `*.minecraft-services.net` and `*.minecraft.net`.
+OpenPak's Minecraft Bedrock backend (`bedrockd`), serving Switch Minecraft Bedrock (`0100D71004694000`, verified on `v1.26.71` / `v10878976`), Minecraft Legends (`01007C6012CC8000`, `v1.18.19068.0`), and cross-platform Bedrock clients across `*.minecraft-services.net` and `*.minecraft.net`.
 
 | | |
 | --- | --- |
@@ -13,7 +13,7 @@ OpenPak's Minecraft Bedrock backend (`bedrockd`), serving Switch (`0100D71004694
 
 | Host family | Capabilities |
 | --- | --- |
-| `client.discovery.minecraft-services.net` | Endpoint discovery (`/api/v1.0/discovery/{clientType}/builds/{buildNumber}`, `/api/v2.0/discovery/blob/client`) advertising all OpenPak Bedrock endpoints, `playfabTitleId: "20CA2"`, and OpenPak STUN/TURN |
+| `client.discovery.minecraft-services.net` | Endpoint discovery (`/api/v1.0/discovery/{clientType}/builds/{buildNumber}`, `/api/v2.0/discovery/blob/client`) advertising all OpenPak Bedrock endpoints, `playfabTitleId: "20CA2"` (Bedrock `1.20+`) or `"1401D"` (Minecraft Legends `1.18.*`), and OpenPak STUN/TURN |
 | `authorization.franchise.minecraft-services.net` | `MCToken` session minting (`/api/v1.0/session/start`, `/refresh`, `/renew`), ES384 Bedrock multiplayer JWT certificate chain signing (`/api/v1.0/multiplayer/session/start`), linked accounts (`/api/v1.0/account/linked`) |
 | `signaling-*.franchise.minecraft-services.net` | NetherNet WebRTC Signaling WebSocket (`WSS /ws/v1.0/messaging/connect`) with coturn HMAC-SHA1 TURN REST credentials (`TurnConfig`) and P2P world session Rewards tracking |
 | `secondary.multiplayer.minecraft-services.net` | Bedrock Parties & Game Invites (`/api/v1.0/party/*`, `/api/v1.0/game/invite`) |

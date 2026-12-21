@@ -488,14 +488,17 @@ func (s *Service) handleLinkedAccounts(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
+	entry := map[string]any{
+		"playFabId":   id.PlayFabID,
+		"xuid":        id.XUID,
+		"displayName": id.DisplayName,
+	}
+	if id.BaasUserID != "" {
+		entry["nintendoAccountId"] = id.BaasUserID
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result": map[string]any{
-			"linkedAccounts": []map[string]any{{
-				"playFabId":         id.PlayFabID,
-				"xuid":              id.XUID,
-				"nintendoAccountId": id.BaasUserID,
-				"displayName":       id.DisplayName,
-			}},
+			"linkedAccounts": []map[string]any{entry},
 		},
 	})
 }

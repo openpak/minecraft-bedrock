@@ -101,6 +101,15 @@ func TestBedrockEndToEndFlow(t *testing.T) {
 				DisplayName: "SteveTest",
 				UUID:        "11111111-1111-4111-8111-111111111111",
 			},
+			"pf-tok-unlinked": {
+				AccountID:   "acct-2",
+				PlayFabID:   "PF222222",
+				EntityID:    "ENT222222",
+				BaasUserID:  "",
+				XUID:        "2533274790395906",
+				DisplayName: "UnlinkedSteve",
+				UUID:        "22222222-2222-4222-8222-222222222222",
+			},
 		},
 	}
 	authSvc, err := auth.Open(dir, fv)
@@ -170,6 +179,16 @@ func TestBedrockEndToEndFlow(t *testing.T) {
 		[]byte(`{"publicKey":"MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEtestkey"}`), authHdr)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"signedToken"`) {
 		t.Fatalf("multiplayer/session/start: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3b. Linked accounts includes nintendoAccountId when linked and omits it when unlinked.
+	rec = do("GET", "authorization.franchise.minecraft-services.net", "/api/v1.0/account/linked", nil, authHdr)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"nintendoAccountId":"baas-1"`) {
+		t.Fatalf("linked accounts (linked): %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do("GET", "authorization.franchise.minecraft-services.net", "/api/v1.0/account/linked", nil, map[string]string{"X-EntityToken": "pf-tok-unlinked"})
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"nintendoAccountId"`) {
+		t.Fatalf("linked accounts (unlinked) must omit nintendoAccountId: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. Virtual currency balance reads Rewards balance (250).
